@@ -17,6 +17,7 @@ import javax.net.ssl.HttpsURLConnection;
 /** Optional official GitHub updates. No APK is installed or downloaded in the background. */
 final class ReleaseUpdates {
     private static final String REPO = "https://github.com/codepdbh/nfsu2-recompiled/";
+    static final String LATEST_PAGE = REPO + "releases/latest";
     private static final String API = "https://api.github.com/repos/codepdbh/nfsu2-recompiled/releases/latest";
     static final class Result {
         final String tag, url, error;
@@ -139,7 +140,10 @@ final class ReleaseUpdates {
             String tag = release.getString("tag_name");
             if (release.optBoolean("draft") || release.optBoolean("prerelease")) tag = "";
             String url = REPO + "releases/tag/" + Uri.encode(tag);
-            // Prefer this release's ARM64 APK. Source ZIPs and links outside our repository are ignored.
+            // The APK this phone can install: ARM64 when it runs 64-bit code (also to move a
+            // 32-bit install to it), ARMv7 otherwise. Source ZIPs and links outside our
+            // repository are ignored.
+            String wanted = android.os.Build.SUPPORTED_64_BIT_ABIS.length > 0 ? "arm64" : "armeabi-v7a";
             JSONArray assets = release.optJSONArray("assets");
             if (assets != null) for (int i = 0; i < assets.length(); i++) {
                 JSONObject asset = assets.getJSONObject(i);
@@ -147,7 +151,7 @@ final class ReleaseUpdates {
                 String download = asset.optString("browser_download_url");
                 if (name.endsWith(".apk") && download.startsWith(REPO + "releases/download/" + Uri.encode(tag) + "/")) {
                     url = download;
-                    if (name.contains("arm64")) break;
+                    if (name.contains(wanted)) break;
                 }
             }
             prefs.edit().putLong("last_check", System.currentTimeMillis())
