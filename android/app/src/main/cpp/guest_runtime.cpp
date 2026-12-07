@@ -254,23 +254,27 @@ void checkGuestProgress() {
     // 50-200 us apart: SoCs with Cortex-A73 cores (Snapdragon 680/665, Helio
     // P60, Exynos 9611) have no vDSO clock (ARM erratum 858921), so each read is
     // a system call of ~1 us, and a fixed 1-in-64 read cost them several percent
-    // of the guest thread.
+    // of the guest thread. Each thread adapts its own interval: shared (0.1.18),
+    // the main thread on a fast core raised it to 4096, and a worker on a little
+    // core of a Helio G85/G99 then ran several times its slice before looking at
+    // the clock, while the main thread waited for the machine.
     //
-    // A thread inside a guest critical section keeps the machine up to 1 ms past
-    // its slice: Most Wanted's loader and main threads take two sections in
+    // A thread inside a guest critical section keeps the machine up to 300 us
+    // past its slice: Most Wanted's loader and main threads take two sections in
     // opposite orders, and a handover between the two acquisitions deadlocked the
-    // loading screen (MW #951, #1058). Windows rarely switches in that window.
-    static unsigned checkpoints=0,interval=64;
-    static std::chrono::steady_clock::time_point lastClockCheck{};
+    // loading screen (MW #951, #1058). The window is a few microseconds; 1 ms
+    // (0.1.18) also lengthened the slices of workers on little cores.
+    thread_local unsigned checkpoints=0,interval=64;
+    thread_local std::chrono::steady_clock::time_point lastClockCheck{};
     if(++checkpoints>=interval){
         checkpoints=0;
         auto now=std::chrono::steady_clock::now();
         auto gap=now-lastClockCheck;lastClockCheck=now;
-        if(gap<std::chrono::microseconds(50)){if(interval<4096u)interval*=2;}
+        if(gap<std::chrono::microseconds(50)){if(interval<1024u)interval*=2;}
         else if(gap>std::chrono::microseconds(200)&&interval>64u)interval/=2;
         if(now>bootDeadline)throw GuestStop("CRT bring-up time budget reached at "+hex(g_cur_func));
         auto slice=renderThread?std::chrono::microseconds(3000):std::chrono::microseconds(500);
-        if(currentTrace().holding)slice+=std::chrono::microseconds(1000);
+        if(currentTrace().holding)slice+=std::chrono::microseconds(300);
         if(now-machine.acquired>=slice&&machine.hasWaiters()){
             yieldGuestMachine();
             if(renderThread){++renderYields;renderWait+=std::chrono::steady_clock::now()-now;}
