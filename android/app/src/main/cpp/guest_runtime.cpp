@@ -1,4 +1,5 @@
 #include "game_log.h"
+#include "game_mods.h"
 #include "host_performance.h"
 #include <initializer_list>
 #include <set>
@@ -404,6 +405,7 @@ uint32_t callGuest(uint32_t va,const uint32_t* args,size_t count,uint32_t cleanu
 inline uint32_t callGuest(uint32_t va,std::initializer_list<uint32_t> args,uint32_t cleanup=0,bool threadStart=false){return callGuest(va,args.begin(),args.size(),cleanup,threadStart);}
 inline uint32_t callGuest(uint32_t va,const std::vector<uint32_t>& args,uint32_t cleanup=0,bool threadStart=false){return callGuest(va,args.data(),args.size(),cleanup,threadStart);}
 #include "guest_threads.inc"
+GameMods gameMods;  // the mods folder (game_mods.h)
 #include "guest_files.inc"
 #include "guest_kernel.inc"
 #include "guest_input.inc"
@@ -879,6 +881,7 @@ std::string connectGuestRuntime(const char* executable) {
         recomp_yield_hook=checkGuestProgress;
         memory=std::make_unique<GuestMemory>();
         hostGameRoot=std::string(executable); hostGameRoot=hostGameRoot.substr(0,hostGameRoot.find_last_of('/'));
+        gameMods.scan(hostGameRoot,"NFSU2");
         g_mem_base=reinterpret_cast<ptrdiff_t>(memory->base());
         testGuestHeaps(*memory);
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest heaps passed ownership, realloc preservation, zero tail, in-place failure and reuse checks");
@@ -984,6 +987,7 @@ void setGuestPointer(float x,float y,int phase){
 }
 void typeGuestText(const std::vector<uint32_t>& characters){enqueueGuestText(characters);}
 void setGuestOnlineServer(const std::string& host){std::lock_guard<MachineMutex> lock(machine);if(!memory&&!host.empty())onlineServer=host;}
+void setGuestMods(bool enabled){std::lock_guard<MachineMutex> lock(machine);if(!memory)gameMods.setEnabled(enabled);}
 void setGuestWidescreen(bool enabled){std::lock_guard<MachineMutex> lock(machine);if(!memory)guestWidescreen=enabled;}
 void setGuestLanguage(const char* language){
     std::lock_guard<MachineMutex> lock(machine);if(memory)return;

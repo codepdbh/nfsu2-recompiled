@@ -67,7 +67,8 @@ final class Diagnostics {
                 + "\nTeléfono: " + Build.MANUFACTURER + " " + Build.MODEL
                 + "\nAndroid: " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"
                 + "\nSoC: " + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL : Build.HARDWARE)
-                + "\nDriver Vulkan: " + (driver == null ? "Sistema" : driver.name) + "\n";
+                + "\nDriver Vulkan: " + (driver == null ? "Sistema" : driver.name)
+                + "\nMods: " + GameMods.describe(GameOptions.get(context, GameOptions.MODS).equals("on")) + "\n";
     }
 
     static File createReport(Context context) throws Exception {

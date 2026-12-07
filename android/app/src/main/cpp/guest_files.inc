@@ -2,13 +2,15 @@ std::string guestWorkingDirectory="C:\\nfsu2";
 void logicalDrives(){ret(4,0);}
 void driveType(){auto path=lower(guestString(arg(0)));ret(path.empty()||path.rfind("c:",0)==0?3:1,1);}
 uint32_t fileError(){switch(errno){case ENOENT:return 2;case EACCES:case EPERM:return 5;case EEXIST:return 80;case ENOSPC:return 112;case EBADF:return 6;default:return 1;}}
-std::filesystem::path gamePath(std::string guest){
+// mods: false for writes and logical names, which stay in the game folder (game_mods.h).
+std::filesystem::path gamePath(std::string guest,bool mods=true){
     std::replace(guest.begin(),guest.end(),'\\','/');auto normalized=lower(guest);
     if(normalized=="c:/nfsu2")guest.clear();
     else if(normalized.rfind("c:/nfsu2/",0)==0)guest=guest.substr(9);
     else if(guest.find(':')!=std::string::npos||guest.rfind("//",0)==0)throw GuestStop("Unsupported guest path: "+guest);
     else {if(!guest.empty()&&guest.front()=='/')guest.erase(0,1);else{auto current=guestWorkingDirectory.substr(8);std::replace(current.begin(),current.end(),'\\','/');if(!current.empty())guest=current+"/"+guest;}}
     auto relative=std::filesystem::path(guest).lexically_normal();for(const auto& part:relative)if(part=="..")throw GuestStop("Guest path leaves nfsu2: "+guest);
+    if(mods)if(auto* mod=gameMods.find(relative,"NFSU2"))return mod->path;
     auto result=std::filesystem::path(hostGameRoot);
     for(const auto& part:relative){if(part==".")continue;std::error_code error;bool found=false;
         for(auto& entry:std::filesystem::directory_iterator(result,error))if(lower(entry.path().filename().string())==lower(part.string())){result=entry.path();found=true;break;}
@@ -34,13 +36,13 @@ void fileType(){
     lastError=6;ret(0,1);
 }
 void longPath(){
-    auto path=gamePath(guestString(arg(0)));std::error_code error;if(!std::filesystem::exists(path,error)){lastError=2;ret(0,3);return;}
+    auto guestPath=guestString(arg(0));auto path=gamePath(guestPath,false);std::error_code error;if(!std::filesystem::exists(path,error)&&!std::filesystem::exists(gamePath(guestPath),error)){lastError=2;ret(0,3);return;}
     auto relative=path.lexically_relative(std::filesystem::weakly_canonical(hostGameRoot)).string();
     std::string result="C:\\nfsu2";if(relative!="."&&!relative.empty())result+="\\"+relative;std::replace(result.begin(),result.end(),'/','\\');
     if(arg(2)<=result.size()){ret(result.size()+1,3);return;}std::memcpy(ptr(arg(1),result.size()+1),result.c_str(),result.size()+1);ret(result.size(),3);
 }
 void createFile(){
-    auto path=gamePath(guestString(arg(0)));uint32_t access=arg(1),disposition=arg(4),flags=arg(5);
+    uint32_t access=arg(1),disposition=arg(4),flags=arg(5);auto path=gamePath(guestString(arg(0)),disposition==3&&!(access&0x40000000u));
     if(flags&0x40000000u)throw GuestStop("Overlapped CreateFile requires asynchronous file service");
     int options=access&0x40000000u?(access&0x80000000u?O_RDWR:O_WRONLY):O_RDONLY;
     switch(disposition){case 1:options|=O_CREAT|O_EXCL;break;case 2:options|=O_CREAT|O_TRUNC;break;case 3:break;case 4:options|=O_CREAT;break;case 5:options|=O_TRUNC;break;default:lastError=87;ret(UINT32_MAX,7);return;}
@@ -162,12 +164,12 @@ void findNextFile(){auto found=fileSearches.find(arg(0));if(found==fileSearches.
     if(!writeFindData(arg(1),search.paths[search.next])){ret(0,2);return;}++search.next;ret(1,2);
 }
 void findClose(){if(!fileSearches.erase(arg(0))){lastError=6;ret(0,1);return;}ret(1,1);}
-void createDirectory(){if(arg(1))throw GuestStop("CreateDirectory security attributes pending");auto path=gamePath(guestString(arg(0)));
+void createDirectory(){if(arg(1))throw GuestStop("CreateDirectory security attributes pending");auto path=gamePath(guestString(arg(0)),false);
     if(::mkdir(path.c_str(),0700)){lastError=errno==EEXIST?183:fileError();ret(0,2);return;}ret(1,2);
 }
 void fullPathName(){
     auto requested=guestString(arg(0));if(requested.empty()){lastError=123;ret(0,4);return;}
-    auto path=gamePath(requested);auto relative=path.lexically_relative(std::filesystem::weakly_canonical(hostGameRoot)).string();
+    auto path=gamePath(requested,false);auto relative=path.lexically_relative(std::filesystem::weakly_canonical(hostGameRoot)).string();
     std::string logical="C:\\nfsu2";if(relative!="."&&!relative.empty())logical+="\\"+relative;
     std::replace(logical.begin(),logical.end(),'/','\\');if(requested.back()=='/'||requested.back()=='\\')logical+='\\';
     uint32_t capacity=arg(1),out=arg(2),part=arg(3);if(capacity<=logical.size()){ret(uint32_t(logical.size()+1),4);return;}
@@ -177,17 +179,17 @@ void fullPathName(){
 }
 // DeleteFileA / MoveFileA inside the game folder (gamePath refuses anything outside it).
 void deleteFile(){
-    auto path=gamePath(guestString(arg(0)));
+    auto path=gamePath(guestString(arg(0)),false);
     if(::unlink(path.c_str())){lastError=fileError();ret(0,1);return;}
     lastError=0;ret(1,1);
 }
 void removeDirectory(){
-    auto path=gamePath(guestString(arg(0)));
+    auto path=gamePath(guestString(arg(0)),false);
     if(::rmdir(path.c_str())){lastError=errno==ENOTEMPTY||errno==EEXIST?145:fileError();ret(0,1);return;}  // ERROR_DIR_NOT_EMPTY
     lastError=0;ret(1,1);
 }
 void moveFile(){
-    auto from=gamePath(guestString(arg(0))),to=gamePath(guestString(arg(1)));
+    auto from=gamePath(guestString(arg(0)),false),to=gamePath(guestString(arg(1)),false);
     struct stat status{};if(!::stat(to.c_str(),&status)){lastError=183;ret(0,2);return;}  // ERROR_ALREADY_EXISTS
     if(::rename(from.c_str(),to.c_str())){lastError=fileError();ret(0,2);return;}
     lastError=0;ret(1,2);

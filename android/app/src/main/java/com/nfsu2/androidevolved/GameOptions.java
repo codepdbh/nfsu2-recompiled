@@ -21,7 +21,7 @@ final class GameOptions {
     }
 
     static final String RESOLUTION = "resolution", FPS = "fps", WIDESCREEN = "widescreen", LATENCY = "latency",
-            TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language";
+            TEXTURES = "textures", MINIMAP = "minimap", LANGUAGE = "language", MODS = "mods";
 
     static final Option[] ALL = {
             new Option(RESOLUTION, "Resolución interna", "75",
@@ -43,6 +43,9 @@ final class GameOptions {
             new Option(TEXTURES, "Texturas comprimidas", "auto",
                     new String[] {"auto", "cpu"},
                     new String[] {"Automático · GPU si las soporta", "Convertir en CPU · compatibilidad"}),
+            new Option(MODS, "Mods (carpeta mods)", "on",
+                    new String[] {"on", "off"},
+                    new String[] {"Activados · se cargan los de la carpeta mods", "Desactivados · juego original"}),
     };
 
     private static final String PREFS = "nfsu2_game";
