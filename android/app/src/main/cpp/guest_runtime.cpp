@@ -2,6 +2,7 @@
 #include "crash_report.h"
 #include "game_language.h"
 #include "game_mods.h"
+#include "guest_machine.h"
 #include "host_performance.h"
 #include <initializer_list>
 #include <set>
@@ -101,53 +102,6 @@ struct State {
 struct Import { std::string name; recomp_func_t function{}; uint64_t calls{}; };
 std::unique_ptr<GuestMemory> memory;
 std::unique_ptr<GuestHeaps> heaps;
-// The guest machine lock: FIFO by ticket and recursive per thread, with the
-// std::recursive_mutex interface the scheduler code already uses.
-//
-// std::recursive_mutex is not fair. The game thread releases the machine
-// around imports and every 500 us, then asks for it again at once and usually
-// wins; the guest audio mixer thread waited behind it, filled its DirectSound
-// ring too late, and the mixer replayed stale data ("the sound loops"). The
-// same starvation made the Windows build stutter until native32 got a ticket
-// lock. Here every unlock hands the machine to the longest waiter.
-class MachineMutex {
-    std::mutex m_;
-    std::condition_variable cv_;
-    uint64_t next_=0,serving_=0;
-    std::thread::id owner_{};
-    unsigned depth_=0;
-public:
-    void lock(){
-        const auto me=std::this_thread::get_id();
-        std::unique_lock<std::mutex> l(m_);
-        if(owner_==me){++depth_;return;}
-        const uint64_t ticket=next_++;
-        cv_.wait(l,[&]{return serving_==ticket;});
-        owner_=me;depth_=1;acquired=std::chrono::steady_clock::now();
-    }
-    // When the current owner got the machine; only the owner reads it.
-    std::chrono::steady_clock::time_point acquired{};
-    bool try_lock(){
-        const auto me=std::this_thread::get_id();
-        std::lock_guard<std::mutex> l(m_);
-        if(owner_==me){++depth_;return true;}
-        if(next_!=serving_)return false;
-        ++next_;owner_=me;depth_=1;acquired=std::chrono::steady_clock::now();return true;
-    }
-    bool hasWaiters(){
-        std::lock_guard<std::mutex> lock(m_);
-        return next_>serving_+1; // the current owner already holds one ticket
-    }
-    void unlock(){
-        {
-            std::lock_guard<std::mutex> l(m_);
-            if(--depth_)return;
-            owner_={};++serving_;
-            if(next_==serving_)return;          // nobody waiting
-        }
-        cv_.notify_all();
-    }
-};
 MachineMutex machine;
 thread_local std::unique_lock<MachineMutex>* machineLease=nullptr;
 thread_local uint32_t guestThreadId=1;
@@ -232,9 +186,19 @@ void yieldGuestMachine(unsigned milliseconds=0,std::chrono::steady_clock::time_p
     else if(milliseconds)std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));else std::this_thread::yield();
     machineLease->lock();saved.load();
 }
+// The same handover for a thread that is blocked: it asks for the machine again when ready()
+// is true (guestSignals.changed() tells it to look), or at `until` (50 ms at most, so a
+// stop, a pause or a fault is still noticed). ready() runs without the machine: atomics only.
+template<class Ready> void waitOutsideMachine(std::chrono::steady_clock::time_point until,Ready ready) {
+    if(!machineLease||!machineLease->owns_lock())throw GuestStop("Guest scheduler ownership missing");
+    {auto& trace=currentTrace();trace.func=g_cur_func;trace.esp=g_esp;}
+    State saved;saved.save();machineLease->unlock();
+    guestSignals.wait(std::min(until,std::chrono::steady_clock::now()+std::chrono::milliseconds(50)),[&]{return stopRequested.load()||ready();});
+    machineLease->lock();saved.load();
+}
 thread_local bool renderThread=false;
 // Render-thread slice handovers and the time spent getting the machine back.
-uint64_t renderYields=0;std::chrono::nanoseconds renderWait{};
+uint64_t renderYields=0,machineTurns=0;std::chrono::nanoseconds renderWait{};
 void checkGuestProgress() {
     while(guestPaused.load()&&!stopRequested.load())yieldGuestMachine(20);
     if(stopRequested.load())throw GuestStop("Guest execution cancelled");
@@ -383,7 +347,7 @@ void d3dDispatch(){
         auto deadline=pacer.deadline(now,frameLimit.load(std::memory_order_relaxed));
         // The renderer has returned; guest audio/streaming workers can use the
         // machine while this thread waits. Late frames incur no extra delay.
-        renderThread=true;
+        if(!renderThread){renderThread=watchesForMachine=true;setMachineSpin(machineSpinFor());}
         if(deadline>now)yieldGuestMachine(0,deadline);
         else if(machine.hasWaiters()){auto before=std::chrono::steady_clock::now();yieldGuestMachine();++renderYields;renderWait+=std::chrono::steady_clock::now()-before;}
         frameBegan=std::chrono::steady_clock::now();
@@ -397,8 +361,9 @@ void d3dDispatch(){
             char detail[256];int used=0;
             for(unsigned slot:top)if(methodTime[slot].count()>0&&used<200)
                 used+=std::snprintf(detail+used,sizeof detail-used," %u.%u=%.2f",slot/256u,slot%256u,double(methodTime[slot].count())/1e6/frames);
-            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Bridge ms/frame by kind.method:%s; render handovers %.1f/frame, waiting %.2f ms/frame",used?detail:" none",
-                double(renderYields)/frames,double(renderWait.count())/1e6/frames);
+            NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Bridge ms/frame by kind.method:%s; render handovers %.1f/frame, waiting %.2f ms/frame, machine turns %.1f/frame",used?detail:" none",
+                double(renderYields)/frames,double(renderWait.count())/1e6/frames,double(machine.turns-machineTurns)/frames);
+            machineTurns=machine.turns;
             renderYields=0;renderWait=std::chrono::nanoseconds{};
             methodTime.fill(std::chrono::nanoseconds{});
             frames=0;since=now;bridgeTime=presentTime=std::chrono::nanoseconds{};bridgeCalls=0;}

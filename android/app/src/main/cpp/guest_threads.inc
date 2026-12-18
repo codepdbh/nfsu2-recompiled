@@ -1,9 +1,11 @@
 // Guest registers remain serialized; blocked native threads release the machine.
 struct GuestThread {
     pthread_t native{};
-    uint32_t id{},handle{},start{},parameter{},stack{},tib{},exitCode=259,suspended{};
+    uint32_t id{},handle{},start{},parameter{},stack{},tib{},exitCode=259;
+    std::atomic<uint32_t> suspended{0};  // read by the thread itself without the machine
     int32_t priority=0;
-    bool started=false,done=false;
+    bool started=false;
+    std::atomic<bool> done{false};
     bool timer=false;
 };
 struct GuestTimer {
@@ -14,14 +16,17 @@ std::map<uint32_t,std::shared_ptr<GuestTimer>> timerHandles;
 std::shared_ptr<GuestThread> timerWorker;uint32_t nextTimerId=1;
 thread_local uint32_t runningTimerId=0;
 void runGuestTimers();
+std::chrono::steady_clock::time_point farAway(){return std::chrono::steady_clock::now()+std::chrono::hours(1);}
+std::atomic<uint32_t> timerChanges{0};  // a new timer may be due before the one the timer thread waits for
 std::vector<std::shared_ptr<GuestThread>> guestThreads;
 std::map<uint32_t,std::shared_ptr<GuestThread>> threadHandles;
 uint32_t nextThreadId=2,nextThreadHandle=0xf0030000;
-struct GuestEvent {bool manual,signaled;};
+// The atomics are read by waitOutsideMachine; after setting one, guestSignals.changed().
+struct GuestEvent {const bool manual;std::atomic<bool> signaled;GuestEvent(bool manualReset,bool set):manual(manualReset),signaled(set){}};
 std::map<uint32_t,std::shared_ptr<GuestEvent>> eventHandles;
 std::map<std::string,std::weak_ptr<GuestEvent>> namedEvents;
 uint32_t nextEventHandle=0xf0040000;
-struct GuestMutex {uint32_t owner=0,depth=0;bool abandoned=false;};
+struct GuestMutex {std::atomic<uint32_t> owner{0};uint32_t depth=0;bool abandoned=false;};
 std::map<uint32_t,std::shared_ptr<GuestMutex>> mutexHandles;
 std::map<std::string,std::weak_ptr<GuestMutex>> namedMutexes;
 uint32_t nextMutexHandle=0xf0080000;
@@ -36,17 +41,17 @@ void createMutex(){
 void releaseMutex(){
     auto value=mutexHandles.find(arg(0));if(value==mutexHandles.end()){lastError=6;ret(0,1);return;}
     if(value->second->owner!=guestThreadId){lastError=288;ret(0,1);return;}
-    if(!--value->second->depth)value->second->owner=0;ret(1,1);
+    if(!--value->second->depth){value->second->owner=0;guestSignals.changed();}ret(1,1);
 }
 void createEvent(){
     auto name=guestString(arg(3));std::shared_ptr<GuestEvent> event;
     if(!name.empty()&&namedMutexes.count(name)&&!namedMutexes[name].expired()){lastError=6;ret(0,4);return;}
     if(!name.empty())event=namedEvents[name].lock();
     lastError=event?183:0;
-    if(!event){event=std::make_shared<GuestEvent>(GuestEvent{arg(1)!=0,arg(2)!=0});if(!name.empty())namedEvents[name]=event;}
+    if(!event){event=std::make_shared<GuestEvent>(arg(1)!=0,arg(2)!=0);if(!name.empty())namedEvents[name]=event;}
     uint32_t handle=nextEventHandle++;eventHandles.emplace(handle,event);ret(handle,4);
 }
-void setEvent(){auto event=eventHandles.find(arg(0));if(event==eventHandles.end()){lastError=6;ret(0,1);return;}event->second->signaled=true;ret(1,1);}
+void setEvent(){auto event=eventHandles.find(arg(0));if(event==eventHandles.end()){lastError=6;ret(0,1);return;}event->second->signaled=true;guestSignals.changed();ret(1,1);}
 void resetEvent(){auto event=eventHandles.find(arg(0));if(event==eventHandles.end()){lastError=6;ret(0,1);return;}event->second->signaled=false;ret(1,1);}
 // ExitThread unwinds the lifted frames back to guestThreadEntry.
 struct GuestThreadExit{uint32_t code;};
@@ -62,7 +67,7 @@ void* guestThreadEntry(void* context){
     std::unique_lock<MachineMutex> lease(machine);machineLease=&lease;guestThreadId=thread.id;
     State fresh;fresh.esp=thread.stack+(4u<<20)-64;fresh.fs=thread.tib;fresh.load();
     try {
-        while(thread.suspended){checkGuestProgress();yieldGuestMachine(1);}
+        while(thread.suspended){checkGuestProgress();waitOutsideMachine(farAway(),[&]{return !thread.suspended.load();});}
         if(thread.timer){
             runGuestTimers();
             thread.exitCode=0;
@@ -75,7 +80,7 @@ void* guestThreadEntry(void* context){
     }catch(const std::exception& error){thread.exitCode=1;guestThreadFault=error.what();}
     heaps->free(GuestHeaps::process,thread.stack);heaps->free(GuestHeaps::process,thread.tib);
     for(auto& value:mutexHandles)if(value.second->owner==thread.id){value.second->owner=0;value.second->depth=0;value.second->abandoned=true;}
-    forgetThreadTrace();thread.done=true;machineLease=nullptr;return nullptr;
+    forgetThreadTrace();thread.done=true;guestSignals.changed();machineLease=nullptr;return nullptr;
 }
 void reapGuestThreads(){
     for(auto it=guestThreads.begin();it!=guestThreads.end();){
@@ -99,10 +104,10 @@ void createThread(){
     if(error){heaps->free(GuestHeaps::process,thread->stack);heaps->free(GuestHeaps::process,thread->tib);lastError=8;ret(0,6);return;}
     thread->started=true;guestThreads.push_back(thread);threadHandles.emplace(thread->handle,thread);
     if(idOut)write32(idOut,thread->id);
-    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Created guest thread %u at %08x suspended=%u",thread->id,thread->start,thread->suspended);
+    NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Created guest thread %u at %08x suspended=%u",thread->id,thread->start,thread->suspended.load());
     ret(thread->handle,6);
 }
-void resumeThread(){auto thread=threadHandles.find(arg(0));if(thread==threadHandles.end()){lastError=6;ret(UINT32_MAX,1);return;}uint32_t old=thread->second->suspended;if(old)--thread->second->suspended;ret(old,1);}
+void resumeThread(){auto thread=threadHandles.find(arg(0));if(thread==threadHandles.end()){lastError=6;ret(UINT32_MAX,1);return;}uint32_t old=thread->second->suspended;if(old){--thread->second->suspended;guestSignals.changed();}ret(old,1);}
 void setThreadPriority(){
     uint32_t handle=arg(0);int32_t priority=static_cast<int32_t>(arg(1));
     if(priority< -2&&priority!= -15){lastError=87;ret(0,2);return;}if(priority>2&&priority!=15){lastError=87;ret(0,2);return;}
@@ -117,7 +122,8 @@ void waitThread(){
     auto mutexFound=mutexHandles.find(handle);
     if(mutexFound!=mutexHandles.end()){
         auto value=mutexFound->second;auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
-        while(value->owner&&value->owner!=guestThreadId){if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){ret(258,2);return;}checkGuestProgress();yieldGuestMachine(1);}
+        while(value->owner&&value->owner!=guestThreadId){if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){ret(258,2);return;}checkGuestProgress();
+            waitOutsideMachine(timeout==UINT32_MAX?farAway():deadline,[&]{return !value->owner.load();});}
         value->owner=guestThreadId;++value->depth;bool abandoned=value->abandoned;value->abandoned=false;ret(abandoned?128:0,2);return;
     }
     auto eventFound=eventHandles.find(handle);
@@ -125,7 +131,8 @@ void waitThread(){
     auto thread=found==threadHandles.end()?nullptr:found->second;
     auto event=eventFound==eventHandles.end()?nullptr:eventFound->second;
     auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
-    while(thread?!thread->done:!event->signaled){if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){ret(258,2);return;}checkGuestProgress();yieldGuestMachine(1);}
+    while(thread?!thread->done:!event->signaled){if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){ret(258,2);return;}checkGuestProgress();
+        waitOutsideMachine(timeout==UINT32_MAX?farAway():deadline,[&]{return thread?thread->done.load():event->signaled.load();});}
     if(event&&!event->manual)event->signaled=false;
     ret(0,2);
 }
@@ -150,6 +157,21 @@ void waitMultiple(){
         handles[i]=read32(list+i*4);
         if(!mutexHandles.count(handles[i])&&!eventHandles.count(handles[i])&&!threadHandles.count(handles[i])){lastError=6;ret(UINT32_MAX,4);return;}
     }
+    // The objects themselves, for looking without the machine (the handle maps need it).
+    std::vector<std::shared_ptr<GuestMutex>> mutexes;std::vector<std::shared_ptr<GuestEvent>> events;std::vector<std::shared_ptr<GuestThread>> threads;
+    for(uint32_t handle:handles){
+        if(auto mutex=mutexHandles.find(handle);mutex!=mutexHandles.end())mutexes.push_back(mutex->second);
+        else if(auto event=eventHandles.find(handle);event!=eventHandles.end())events.push_back(event->second);
+        else threads.push_back(threadHandles.at(handle));
+    }
+    const uint32_t self=guestThreadId;
+    auto ready=[&]{
+        uint32_t count=0;
+        for(auto& mutex:mutexes){uint32_t owner=mutex->owner.load();count+=!owner||owner==self;}
+        for(auto& event:events)count+=event->signaled.load();
+        for(auto& thread:threads)count+=thread->done.load();
+        return all?count==handles.size():count!=0;
+    };
     auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
     WaitScope scope(all?"WaitForMultipleObjects(all)":"WaitForMultipleObjects(any)",handles[0]);
     for(;;){
@@ -160,11 +182,11 @@ void waitMultiple(){
             }
         }else for(uint32_t i=0;i<count;++i)if(waitableReady(handles[i])){ret((acquireWaitable(handles[i])?128:0)+i,4);return;}
         if(timeout!=UINT32_MAX&&std::chrono::steady_clock::now()>=deadline){ret(258,4);return;}
-        checkGuestProgress();yieldGuestMachine(1);
+        checkGuestProgress();waitOutsideMachine(timeout==UINT32_MAX?farAway():deadline,ready);
     }
 }
 void joinGuestThreads(std::unique_lock<MachineMutex>& lease){
-    stopRequested=true;lease.unlock();
+    stopRequested=true;guestSignals.changed();lease.unlock();
     for(auto& thread:guestThreads)if(thread->started){pthread_join(thread->native,nullptr);thread->started=false;}
     lease.lock();
 }
@@ -172,7 +194,9 @@ void runGuestTimers(){
     while(!stopRequested){
         checkGuestProgress();std::shared_ptr<GuestTimer> next;
         for(const auto& entry:timerHandles)if(!entry.second->cancelled&&(!next||entry.second->due<next->due))next=entry.second;
-        if(!next||std::chrono::steady_clock::now()<next->due){yieldGuestMachine(1);continue;}
+        if(!next||std::chrono::steady_clock::now()<next->due){
+            const uint32_t seen=timerChanges.load();
+            waitOutsideMachine(next?next->due:farAway(),[&]{return timerChanges.load()!=seen;});continue;}
         next->running=true;runningTimerId=next->id;
         try{callGuest(next->callback,{next->id,0,next->parameter,0,0});}
         catch(...){next->running=false;runningTimerId=0;throw;}
@@ -188,6 +212,7 @@ void timeSetEvent(){
     uint32_t id=nextTimerId++;auto timer=std::make_shared<GuestTimer>();
     timer->id=id;timer->delay=delay;timer->callback=callback;timer->parameter=arg(3);timer->periodic=flags&1;timer->synchronous=flags&0x100;
     timer->due=std::chrono::steady_clock::now()+std::chrono::milliseconds(delay);timerHandles.emplace(id,timer);
+    ++timerChanges;guestSignals.changed();
     if(timerWorker){if(timerWorker->done){timerHandles.erase(id);ret(0,5);return;}
         if(id%500==0)NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest timer %u reuses worker thread %u",id,timerWorker->id);ret(id,5);return;}
     auto thread=std::make_shared<GuestThread>();thread->id=nextThreadId++;thread->timer=true;
