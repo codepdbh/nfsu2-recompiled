@@ -26,9 +26,8 @@ import java.util.zip.ZipOutputStream;
 /**
  * Crash detection and tester reports (after the MW port). Reports contain this app's own log, the
  * device and the launcher options; never game files or saves. Nothing is uploaded automatically.
- * GitHub cannot take an attachment through the new-issue link, so the issue body carries a compact
- * technical summary of the game log, and the full ZIP is saved to Download/NFSU2 for the player to
- * attach.
+ * The issue text carries the error lines of the last session; the full ZIP is only saved when the
+ * player asks for it.
  */
 final class Diagnostics {
     static final String ISSUES = "https://github.com/codepdbh/nfsu2-recompiled/issues/new";
@@ -102,51 +101,66 @@ final class Diagnostics {
         return report;
     }
 
-    /** The last game lines (runtime, DXVK, crashes) for the issue body. They come from the
-     *  game's own files/game.log (game_log.h): by the time the player reports, Android has
-     *  usually dropped them from logcat, and most issue bodies arrived with an empty tail.
-     *  Crash lines (debuggerd, AndroidRuntime) only exist in logcat. */
+    /** The session the report is about, oldest line first, in the threadtime layout compact()
+     *  reads. It comes from the game's own files/game.log (game_log.h, crash_report.h): by the
+     *  time the player reports, Android has usually dropped it from logcat. A player who opened
+     *  the game again after a crash gets the session that crashed. */
     static String logTail(Context context) {
-        StringBuilder text = new StringBuilder();
-        java.io.File log = new java.io.File(context.getFilesDir(), "game.log");
-        boolean gameLog = log.isFile() && log.length() > 0;
-        if (gameLog) {
-            try (java.io.RandomAccessFile input = new java.io.RandomAccessFile(log, "r")) {
-                long start = Math.max(0, input.length() - 512 * 1024);
-                byte[] data = new byte[(int) (input.length() - start)];
-                input.seek(start);
-                input.readFully(data);
-                String[] lines = new String(data, StandardCharsets.UTF_8).split("\n");
-                for (int i = start > 0 ? 1 : 0; i < lines.length; i++) {
-                    // "11-06 10:12:25.274 I TAG: text" in the threadtime layout compact() reads.
-                    String[] parts = lines[i].split(" ", 4);
-                    int colon = parts.length < 4 ? -1 : parts[3].indexOf(": ");
-                    if (colon < 0) continue;
-                    text.append(parts[0]).append(' ').append(parts[1]).append(" 0 0 ").append(parts[2]).append(' ')
-                            .append(parts[3], 0, colon).append(" : ").append(parts[3].substring(colon + 2)).append('\n');
-                }
-            } catch (IOException error) {
-                gameLog = false;
-                text.setLength(0);
+        String text = "";
+        for (String name : new String[] {"game.log", "game-previous.log", "game-older.log"}) {
+            String session = session(new File(context.getFilesDir(), name));
+            if (text.isEmpty()) text = session;
+            // Two sessions back at most, and said so: the report may be about something else.
+            if (STOPPED.matcher(session).find()) {
+                text = session + (name.equals("game.log") ? "" : session.substring(session.lastIndexOf('\n', session.length() - 2) + 1)
+                        .replaceFirst(" [VDIWEF] (\\S+) : .*", " E $1 : (Registro de una sesión anterior: " + name + ")"));
+                break;
             }
         }
+        boolean gameLog = !text.isEmpty();
         try {
-            text.append(new String(gameLog ? logcat(0, "AndroidRuntime:E", "DEBUG:F", "libc:F", "*:S")
-                    : logcat(0, "NFSU2:I", "DXVK:W", "AndroidRuntime:E", "DEBUG:F", "libc:F", "*:S"), StandardCharsets.UTF_8));
+            text += new String(gameLog ? logcat(0, "AndroidRuntime:E", "DEBUG:F", "libc:F", "*:S")
+                    : logcat(0, "NFSU2:I", "DXVK:W", "AndroidRuntime:E", "DEBUG:F", "libc:F", "*:S"), StandardCharsets.UTF_8);
         } catch (IOException error) {
-            text.append(error);
+            text += error;
         }
+        return text;
+    }
+
+    private static String session(File log) {
+        StringBuilder text = new StringBuilder();
+        if (!log.isFile() || log.length() == 0) return "";
+        try (java.io.RandomAccessFile input = new java.io.RandomAccessFile(log, "r")) {
+            long start = Math.max(0, input.length() - 512 * 1024);
+            byte[] data = new byte[(int) (input.length() - start)];
+            input.seek(start);
+            input.readFully(data);
+            String[] lines = new String(data, StandardCharsets.UTF_8).split("\n");
+            for (int i = start > 0 ? 1 : 0; i < lines.length; i++) {
+                // "11-06 10:12:25.274 I TAG: text"
+                String[] parts = lines[i].split(" ", 4);
+                int colon = parts.length < 4 ? -1 : parts[3].indexOf(": ");
+                if (colon < 0) continue;
+                text.append(parts[0]).append(' ').append(parts[1]).append(" 0 0 ").append(parts[2]).append(' ')
+                        .append(parts[3], 0, colon).append(" : ").append(parts[3].substring(colon + 2)).append('\n');
+            }
+        } catch (IOException error) { return ""; }
         return text.toString();
     }
 
+    // A session that ended badly.
+    private static final java.util.regex.Pattern STOPPED = java.util.regex.Pattern.compile(
+            "Guest crash: |Guest stall|integration boundary: (?!Guest requested ExitProcess)");
     // Lines that explain a stop, a stall or a missing piece of the Windows layer.
     private static final java.util.regex.Pattern KEY_LINE = java.util.regex.Pattern.compile(
-            "stopped|boundary|pendiente|unresolved|stall|  thread |FATAL|Fatal|SIGSEGV|SIGBUS|abort|DeadSystem|E DXVK|MessageBox"
-            // Native crash frames inside our libraries (symbolized later with symbols-vX.Y.Z).
-            + "|#[01][0-9] pc [0-9a-f]+ .*libnfsu2");
+            "Guest crash: |Guest registers: |Guest stack: |Guest native frames: |Guest read: |Guest missing files|boundary|pendiente"
+            + "|nresolved|Guest stall|  thread |Language file |Fatal signal|abort|MessageBox|ReadFile short"
+            + "| [EF] (?!libc|DEBUG)|#[01][0-9] pc [0-9a-f]+ .*libnfsu2");
     // Per-frame or per-file chatter that crowds out the useful part of the tail.
     private static final java.util.regex.Pattern NOISE = java.util.regex.Pattern.compile(
-            "Guest file |touch DIK|Keyboard buffered|D3D9 COM|Guest timer|Guest import|Guest LoadLibrary d3d9|VirtualProtect|presentation|Audio producer|Audio mix|Audio health|Keyboard snapshot");
+            "Guest file |touch DIK|Keyboard |D3D9 COM|Guest timer|Guest import|Guest LoadLibrary|VirtualProtect|presentation|Audio producer|Audio mix"
+            + "|Audio health|SetActionMap|Bridge ms/frame|Surface Release|DirectInput|DirectSound|Registry |online (thread|native)|Presented frames|minimap |Minimap"
+            + "|CPU DXT fallback|Movie .* missing|Input Acquire|Data directory|Winsock: trafico");
     // GitHub refuses the new-issue link past roughly 8 KB once it is URL-encoded.
     private static final int URL_BUDGET = 7500;
 
@@ -157,33 +171,87 @@ final class Diagnostics {
         if (parts.length < 6) return line;
         String message = parts[5];
         int colon = message.indexOf(": ");
-        return parts[1] + " " + parts[4] + " " + (colon >= 0 ? message.substring(colon + 2) : message);
+        // Error lines are for reading, not for filling the link with one of them.
+        String text = parts[1] + " " + parts[4] + " " + (colon >= 0 ? message.substring(colon + 2) : message);
+        return text.length() > 420 ? text.substring(0, 420) + "…" : text;
     }
 
-    static Uri issueUri(Context context, String crash, String zipLocation) {
-        List<String> key = new java.util.ArrayList<>(), tail = new java.util.ArrayList<>();
-        String lastFrame = null;
-        for (String line : logTail(context).split("\n")) {
-            if (line.contains("presentation")) lastFrame = compact(line);
-            if (KEY_LINE.matcher(line).find()) key.add(compact(line));
-            else if (line.contains(" NFSU2 ") && !NOISE.matcher(line).find()) tail.add(compact(line));
+    /** Lines that only differ in their time or numbers become one, with how often it came. */
+    private static List<String> distinct(List<String> lines) {
+        java.util.LinkedHashMap<String, Integer> count = new java.util.LinkedHashMap<>();
+        java.util.HashMap<String, String> last = new java.util.HashMap<>();
+        for (String line : lines) {
+            String text = line.length() > 13 ? line.substring(13) : line;
+            // Crash data and stack lines are different on purpose.
+            String key = text.contains("Guest ") || text.contains(" pc ") || text.contains("  thread ") ? text : text.replaceAll("[0-9a-f]*[0-9][0-9a-f]*", "#");
+            Integer seen = count.remove(key);
+            count.put(key, seen == null ? 1 : seen + 1);
+            last.put(key, line);
         }
-        if (key.size() > 35) key = key.subList(key.size() - 35, key.size());
-        if (tail.size() > 60) tail = tail.subList(tail.size() - 60, tail.size());
+        List<String> result = new java.util.ArrayList<>();
+        for (java.util.Map.Entry<String, Integer> entry : count.entrySet())
+            result.add(last.get(entry.getKey()) + (entry.getValue() > 1 ? " (x" + entry.getValue() + ")" : ""));
+        return result;
+    }
+
+    private static <T> List<T> last(List<T> list, int count) {
+        return list.size() <= count ? list : new java.util.ArrayList<>(list.subList(list.size() - count, list.size()));
+    }
+
+    /** The errors of the last session, its last frame and its last lines. */
+    private static final class ErrorLog {
+        final List<String> errors, tail;
+        final String frame;
+        ErrorLog(Context context) {
+            List<String> key = new java.util.ArrayList<>(), rest = new java.util.ArrayList<>();
+            String lastFrame = null;
+            String log = logTail(context);
+            // Our own crash lines say more in less room than Android's dump of the same crash.
+            boolean ours = log.contains("Guest native frames: ");
+            for (String line : log.split("\n")) {
+                if (line.contains("presentation")) { lastFrame = compact(line); continue; }
+                if (ours && (line.contains(" DEBUG ") || line.contains("DEBUG   :") || line.contains("Fatal signal"))) continue;
+                if (KEY_LINE.matcher(line).find() || line.contains("AndroidRuntime")) key.add(compact(line));
+                else if (line.contains(" NFSU2 ") && !NOISE.matcher(line).find()) rest.add(compact(line));
+            }
+            errors = last(distinct(key), 40);
+            tail = distinct(rest);
+            frame = lastFrame;
+        }
+        String text(int errorLines, int tailLines) {
+            List<String> shownErrors = last(errors, errorLines), shownTail = last(tail, tailLines);
+            return (shownErrors.isEmpty() ? "(sin líneas de error)" : String.join("\n", shownErrors))
+                    + (frame == null ? "" : "\nÚltimo fotograma: " + frame)
+                    + (shownTail.isEmpty() ? "" : "\n--- últimas líneas del juego ---\n" + String.join("\n", shownTail));
+        }
+    }
+
+    /** The new-issue link with the error lines already written, and the longer log to paste. */
+    static final class Issue {
+        final Uri uri;
+        final String log;
+        Issue(Uri uri, String log) { this.uri = uri; this.log = log; }
+    }
+
+    static Issue issue(Context context, String crash) {
+        ErrorLog log = new ErrorLog(context);
         String title = "[Android] " + Build.MODEL + ": " + (crash == null ? "" : "cierre inesperado");
+        int errors = log.errors.size(), tail = Math.min(log.tail.size(), 40);
         while (true) {
             String body = "### Qué ocurrió\n" + (crash == null ? "" : crash + "\n") + "\n### Pasos para reproducirlo\n\n"
                     + "### Dispositivo\n" + summary(context)
-                    + "\n### Registro completo\nGuardado en el móvil en **" + zipLocation
-                    + "**. Si puedes, adjúntalo aquí: arrástralo o toca \"Paste, drop, or click to add files\".\n"
-                    + "\n### Resumen técnico\n```\n" + String.join("\n", key)
-                    + (lastFrame == null ? "" : "\nÚltimo fotograma: " + lastFrame)
-                    + "\n--- últimas líneas del juego ---\n" + String.join("\n", tail) + "\n```\n";
-            Uri uri = Uri.parse(ISSUES).buildUpon().appendQueryParameter("title", title).appendQueryParameter("body", body).build();
-            if (uri.toString().length() <= URL_BUDGET || (tail.isEmpty() && key.size() <= 1)) return uri;
-            if (!tail.isEmpty()) tail = tail.subList(Math.min(tail.size(), 5), tail.size());
-            else key = key.subList(1, key.size());
+                    + "\n### Resumen técnico\n```\n" + log.text(errors, tail) + "\n```\n";
+            // Form encoding: a space is "+", not "%20", so about a fifth more log fits.
+            String link = ISSUES + "?title=" + encode(title) + "&body=" + encode(body);
+            if (link.length() <= URL_BUDGET || (tail == 0 && errors <= 1))
+                return new Issue(Uri.parse(link), "```\n" + log.text(40, 300) + "\n```\n");
+            if (tail > 0) tail = Math.max(0, tail - 3); else --errors;
         }
+    }
+
+    private static String encode(String text) {
+        try { return java.net.URLEncoder.encode(text, "UTF-8"); }
+        catch (java.io.UnsupportedEncodingException error) { throw new IllegalStateException(error); }
     }
 
     /** Copies the report to Download/NFSU2 (MediaStore: an app needs no permission for its own files). */

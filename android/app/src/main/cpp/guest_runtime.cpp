@@ -1,4 +1,6 @@
 #include "game_log.h"
+#include "crash_report.h"
+#include "game_language.h"
 #include "game_mods.h"
 #include "host_performance.h"
 #include <initializer_list>
@@ -410,6 +412,7 @@ inline uint32_t callGuest(uint32_t va,std::initializer_list<uint32_t> args,uint3
 inline uint32_t callGuest(uint32_t va,const std::vector<uint32_t>& args,uint32_t cleanup=0,bool threadStart=false){return callGuest(va,args.data(),args.size(),cleanup,threadStart);}
 #include "guest_threads.inc"
 GameMods gameMods;  // the mods folder (game_mods.h)
+CrashReport crashReport;  // crash_report.h
 #include "guest_files.inc"
 #include "guest_kernel.inc"
 #include "guest_input.inc"
@@ -891,6 +894,7 @@ std::string connectGuestRuntime(const char* executable) {
         NFS_RUNTIME_LOG(ANDROID_LOG_INFO,"NFSU2","Guest heaps passed ownership, realloc preservation, zero tail, in-place failure and reuse checks");
         heaps=std::make_unique<GuestHeaps>(*memory);
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
+        crashReport.install("NFSU2",memory->base(),GuestMemory::size,{&g_eax,&g_ecx,&g_edx,&g_ebx,&g_esp,&g_ebp,&g_esi,&g_edi,&g_cur_func});
         configureD3D9Bridge(memory->base(),allocate,freeD3DGuest);
 #endif
         loadImage(executable);
@@ -932,6 +936,7 @@ std::string connectGuestRuntime(const char* executable) {
         return "Entrada guest terminada: "+std::to_string(result);
     } catch (const std::exception& e) {
         NFS_RUNTIME_LOG(ANDROID_LOG_WARN,"NFSU2","Guest integration boundary: %s",e.what());
+        if(!std::strstr(e.what(),"ExitProcess("))crashReport.logFiles();
         joinGuestThreads(guard);machineLease=nullptr;shutdownGuestSound();
 #if defined(__ANDROID__) || defined(NFS_D3D9_BACKEND)
         shutdownD3D9Bridge();
